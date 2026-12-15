@@ -37,6 +37,7 @@ const LIVE_VOICE_OPTIONS = new Set(['Aoede', 'Kore', 'Puck', 'Charon', 'Fenrir']
 const lastWorkingModelByBucket: Record<string, string> = {};
 const unavailableModelUntil = new Map<string, number>();
 let directAiUsageMode = false;
+let lastGeminiFailure = '';
 let cachedAiEnabled: { value: boolean; expiresAt: number } | null = null;
 
 const CAREER_CATEGORIES = [
@@ -591,8 +592,19 @@ async function generateWithGeminiFallbacks(params: {
       }
 
       if (!res.ok) {
+        let upstreamMessage = '';
+        try {
+          const errBody = await res.json() as GeminiGenerateResponse;
+          upstreamMessage = (errBody.error?.message || errBody.error?.status || '').slice(0, 220);
+        } catch { /* non-JSON error body */ }
+        lastGeminiFailure = `${model} -> HTTP ${res.status}${upstreamMessage ? `: ${upstreamMessage}` : ''}`;
         if (res.status === 404) {
           unavailableModelUntil.set(model, Date.now() + 10 * 60 * 1000);
+        }
+        // Invalid/expired key or exhausted quota affects every model; stop burning time on the rest.
+        if (res.status === 401 || res.status === 403 || (res.status === 400 && /api key/i.test(upstreamMessage))) {
+          observability.log('error', 'gemini.key_rejected', { model, status_code: res.status });
+          break;
         }
         observability.log('warn', 'gemini.fallback_http_error', { model, status_code: res.status });
         continue;
@@ -639,6 +651,7 @@ async function generateWithGeminiFallbacks(params: {
       const tokensOut = Math.max(0, Math.round(Number(data.usageMetadata?.candidatesTokenCount ?? Math.ceil(rawText.length / 4))));
       return { modelResult: shaped, modelUsed: model, tokensIn, tokensOut };
     } catch (error) {
+      lastGeminiFailure = `${model} -> ${error instanceof Error ? error.name : 'UnknownError'}`;
       observability.log('warn', 'gemini.fallback_exception', {
         model,
         error_name: error instanceof Error ? error.name : 'UnknownError',
@@ -1120,7 +1133,19 @@ serveObservedEdgeFunction('ai-gateway', async (req: Request, observability) => {
           tokensIn: null,
           tokensOut: null,
         });
-        return response({ error: 'All configured AI models were busy or unavailable. Please try again shortly.' }, 502);
+        const detail = lastGeminiFailure;
+        observability.log('error', 'ai_gateway.all_models_failed', { detail: detail.slice(0, 200) });
+        const keyProblem = /HTTP (401|403)|API key/i.test(detail);
+        const quotaProblem = /HTTP 429/.test(detail);
+        const hint = keyProblem
+          ? 'The Gemini API key was rejected. Create a new key in Google AI Studio and update the GEMINI_API_KEY Supabase secret.'
+          : quotaProblem
+            ? 'The Gemini API quota is exhausted. Wait a minute, enable billing, or use a different key.'
+            : 'All configured AI models were busy or unavailable. Please try again shortly.';
+        return response({
+          error: 'ai_provider_unavailable',
+          message: detail ? `${hint} (${detail})` : hint,
+        }, 502);
       }
 
       if (feature === 'role') resultBundle.modelResult.role_title = cleanInput.role_title;
